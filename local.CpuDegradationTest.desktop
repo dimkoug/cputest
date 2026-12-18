@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=CPU Degradation Test
+Comment=Stress-test the CPU with verified workloads and detect instability
+Exec=python3 /path/to/cpu_degradation_test.py
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;
+StartupWMClass=local.CpuDegradationTest
