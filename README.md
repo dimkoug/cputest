@@ -2,6 +2,8 @@
 
 A GNOME desktop app (Python + GTK4/libadwaita) that runs verified [stress-ng](https://github.com/ColinIanKing/stress-ng) workloads to detect CPU instability or degradation, for example on Intel 13th/14th-gen Raptor Lake chips.
 
+![CPU Degradation Test after a passing Standard run on an i9-13900K](docs/screenshot.png)
+
 ## Features
 
 - **Presets**
