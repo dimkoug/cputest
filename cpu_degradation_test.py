@@ -30,6 +30,14 @@ STRESS_NG = shutil.which("stress-ng")
 SETSID = shutil.which("setsid")
 HISTORY_FILE = os.path.join(GLib.get_user_data_dir(), "cpu-degradation-test", "history.json")
 SLOW_CORE = 0.90  # flag a core below 90% of the median of its kind
+PKEXEC = shutil.which("pkexec")
+LIMITS_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cpu_limits_helper.py")
+# MSR_CORE_PERF_LIMIT_REASONS (0x64F) status bits: what is holding the clock back
+LIMIT_REASONS = {
+    0: "PROCHOT", 1: "Thermal", 4: "Residency", 5: "Thermal average", 6: "VR thermal",
+    7: "VR current", 8: "Electrical", 9: "Core power", 10: "PL1", 11: "PL2",
+    12: "Max turbo (TRL)", 13: "Turbo transition",
+}
 
 KERNEL_FAIL = re.compile(r"mce:|machine check|hardware error", re.I)
 KERNEL_WARN = re.compile(r"segfault|general protection|traps:|invalid opcode|throttl", re.I)
@@ -104,6 +112,7 @@ class Core:
     core_id: int      # topology core_id, matches coretemp's "Core N"
     cpus: list        # all logical CPUs (hardware threads) of the core
     num: int = 0      # number within its kind: P-cores 0..n, E-cores 0..m
+    max_mhz: int = 0  # highest clock this core may reach (TVB included)
 
     @property
     def letter(self):
@@ -132,8 +141,104 @@ def physical_cores():
         kind = "P-core" if cpu in p_cores else "E-core" if cpu in e_cores else "core"
         core_id = int(read(f"{d}/topology/core_id", "-1") or -1)
         num = sum(1 for c in cores if c.kind == kind)
-        cores.append(Core(cpu, kind, core_id, sorted(parse_cpulist(siblings)), num))
+        max_mhz = int(read(f"{d}/cpufreq/cpuinfo_max_freq", "0") or 0) // 1000
+        cores.append(Core(cpu, kind, core_id, sorted(parse_cpulist(siblings)), num, max_mhz))
     return cores
+
+
+def favoured_cores(cores):
+    """{cpu: (max MHz, base MHz)} for cores allowed a higher clock than others of their kind."""
+    out = {}
+    for kind in {c.kind for c in cores}:
+        same = [c for c in cores if c.kind == kind and c.max_mhz]
+        if not same:
+            continue
+        base = min(c.max_mhz for c in same)
+        for c in same:
+            if c.max_mhz > base:
+                out[c.cpu] = (c.max_mhz, base)
+    return out
+
+
+def turbo_summary(cores):
+    parts = []
+    fav = favoured_cores(cores)
+    for kind in ("P-core", "E-core", "core"):
+        same = [c for c in cores if c.kind == kind and c.max_mhz]
+        if not same:
+            continue
+        base = min(c.max_mhz for c in same)
+        label = {"P-core": "P-cores", "E-core": "E-cores"}.get(kind, "Cores")
+        parts.append(f"{label} {base / 1000:.1f} GHz")
+        top = [c for c in same if c.cpu in fav]
+        if top:
+            names = ", ".join(c.short for c in top)
+            parts.append(f"{names} up to {top[0].max_mhz / 1000:.1f} GHz (TVB, while cool)")
+    return " · ".join(parts) or "unknown"
+
+
+def power_limits():
+    base = "/sys/class/powercap/intel-rapl:0"
+    if not os.path.isdir(base):
+        base = "/sys/class/powercap/amd-rapl:0"
+    names = {"long_term": "PL1", "short_term": "PL2", "peak_power": "PL4"}
+    parts = []
+    for i in range(3):
+        name = names.get(read(f"{base}/constraint_{i}_name"))
+        watts = read(f"{base}/constraint_{i}_power_limit_uw")
+        if not name or not watts.isdigit():
+            continue
+        text = f"{name} {int(watts) / 1e6:.0f} W"
+        tau = read(f"{base}/constraint_{i}_time_window_us")
+        if name == "PL1" and tau.isdigit() and int(tau) >= 1e6:
+            text += f" ({int(tau) / 1e6:.0f} s)"
+        parts.append(text)
+    return " · ".join(parts) or "unknown"
+
+
+def tjmax():
+    for d in glob.glob("/sys/class/hwmon/hwmon*"):
+        if read(f"{d}/name") == "coretemp":
+            crit = read(f"{d}/temp1_crit")
+            if crit.isdigit():
+                return f"{int(crit) / 1000:.0f} °C"
+    return "unknown"
+
+
+def decode_trl(ratios, counts):
+    """Turbo ratio limit MSRs -> 'n active: X GHz' groups."""
+    if not ratios:
+        return ""
+    groups, prev = [], 0  # [first core count, last core count, ratio]
+    for i in range(8):
+        r = (ratios >> (8 * i)) & 0xFF
+        c = (counts >> (8 * i)) & 0xFF if counts else i + 1
+        if not r or not c or c <= prev:
+            break
+        if groups and groups[-1][2] == r:
+            groups[-1][1] = c  # same clock as the previous group: merge
+        else:
+            groups.append([prev + 1, c, r])
+        prev = c
+    return " · ".join(f"{a}–{b} active: {r / 10:.1f} GHz" if b > a else
+                      f"{a} active: {r / 10:.1f} GHz" for a, b, r in groups)
+
+
+def decode_ratios(value):
+    """Distinct non-zero ratio bytes, low byte first, in GHz."""
+    out = []
+    for i in range(8):
+        r = ((value or 0) >> (8 * i)) & 0xFF
+        if not r:
+            break
+        if not out or out[-1] != r / 10:
+            out.append(r / 10)
+    return out
+
+
+def reason_names(bits):
+    return [name for bit, name in LIMIT_REASONS.items() if bits >> bit & 1] + \
+        [f"bit {b}" for b in range(16) if bits >> b & 1 and b not in LIMIT_REASONS]
 
 
 class Sensors:
@@ -246,6 +351,9 @@ class Phase:
     peak_mhz: float | None = None
     peak_watts: float | None = None
     peak_core_temp: float | None = None
+    peak_vid: float | None = None
+    limit_secs: dict = field(default_factory=dict)
+    tvb_mhz: int | None = None  # favoured core: the TVB clock it may reach
     core_id: int | None = None
     core: int | None = None
     kind: str = ""
@@ -275,6 +383,14 @@ class Phase:
             bits.append(f"this core {self.peak_core_temp:.0f}°C")
         if self.peak_mhz is not None:
             bits.append(f"{self.peak_mhz / 1000:.2f} GHz")
+            if self.tvb_mhz:
+                reached = self.peak_mhz >= self.tvb_mhz - 60
+                bits.append("TVB reached" if reached else "TVB not reached")
+        if self.peak_vid is not None:
+            bits.append(f"{self.peak_vid:.3f} V")
+        if self.limit_secs:
+            top = sorted(self.limit_secs.items(), key=lambda kv: -kv[1])[:3]
+            bits.append("limited by " + ", ".join(f"{k} {v} s" for k, v in top))
         if self.peak_watts is not None:
             bits.append(f"{self.peak_watts:.0f} W")
         if self.throttle_events:
@@ -328,6 +444,11 @@ class MainWindow(Adw.ApplicationWindow):
         self.var_timer = 0
         self.paused = False
         self.comparison = None
+        self.limits_proc = None
+        self.limits_info = None
+        self.limits_now = None   # latest helper sample
+        self.trl_rows = []
+        self.fav = favoured_cores(self.cores)
         self.running = False
         self.stop_reason = None
         self.run_start = 0.0
@@ -393,10 +514,25 @@ class MainWindow(Adw.ApplicationWindow):
             ("Microcode", cpuinfo_field("microcode")),
             ("BIOS", bios),
             ("Governor", read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "?")),
+            ("Max clocks", turbo_summary(self.cores)),
+            ("Power limits", power_limits()),
+            ("TjMax", tjmax()),
         ]:
             row = Adw.ActionRow(title=title, subtitle=value, subtitle_selectable=True)
             row.add_css_class("property")
             sysgrp.add(row)
+        self.sysgrp = sysgrp
+        self.limits_row = Adw.ActionRow(title="Live limits and voltage")
+        self.limits_btn = Gtk.Button(label="Enable", valign=Gtk.Align.CENTER)
+        self.limits_btn.connect("clicked", self._on_limits_clicked)
+        self.limits_row.add_suffix(self.limits_btn)
+        intel = os.path.isdir("/sys/devices/system/cpu/cpu0/thermal_throttle")
+        if PKEXEC and os.path.exists(LIMITS_HELPER) and intel:
+            self.limits_row.set_subtitle(self.LIMITS_HINT)
+        else:
+            self.limits_btn.set_sensitive(False)
+            self.limits_row.set_subtitle("Needs an Intel CPU and pkexec (polkit)")
+        sysgrp.add(self.limits_row)
         box.append(sysgrp)
 
         plan = Adw.PreferencesGroup(title="Test plan")
@@ -491,11 +627,16 @@ class MainWindow(Adw.ApplicationWindow):
             tiles.append(t5)
         else:
             self.v_watts = None
+        self.vid_tile, self.v_vid = self._tile("Core voltage (VID)")
+        self.vid_tile.set_visible(False)
+        tiles.append(self.vid_tile)
         tiles.append(t4)
         box.append(tiles)
 
         self.progress = Gtk.ProgressBar(show_text=True, text="Idle")
         box.append(self.progress)
+        self.limit_label = Gtk.Label(xalign=0, visible=False, css_classes=["caption"])
+        box.append(self.limit_label)
 
         self.chart = Gtk.DrawingArea(vexpand=True, content_height=200 if self.heat_cores else 260)
         self.chart.set_draw_func(self._draw_chart)
@@ -541,7 +682,8 @@ class MainWindow(Adw.ApplicationWindow):
                 extra = f" ({len(cpus)} threads)" if len(cpus) > 1 else ""
                 name = (f"Round {r} · " if rounds > 1 else "") + f"{c.name}{extra}"
                 phases.append(Phase(name, len(cpus), taskset=c.cpu, cpus=cpus,
-                                    core=i, kind=c.kind, core_id=c.core_id))
+                                    core=i, kind=c.kind, core_id=c.core_id,
+                                    tvb_mhz=self.fav.get(c.cpu, (None,))[0]))
         return phases
 
     def _phase_seconds(self):
@@ -845,12 +987,124 @@ class MainWindow(Adw.ApplicationWindow):
             if pct <= -5:
                 text += (" A drop this large can mean degradation, or a change in BIOS, "
                          "microcode, cooling or background load.")
+        hits = {}
+        for p in self.phases:
+            for k, v in p.limit_secs.items():
+                if k != "Max turbo (TRL)":
+                    hits[k] = hits.get(k, 0) + v
+        if hits:
+            top = sorted(hits.items(), key=lambda kv: -kv[1])[:4]
+            text += " Clock limits hit: " + ", ".join(f"{k} {v} s" for k, v in top) + "."
         throttled = sum(p.throttle_events for p in self.phases)
         if throttled:
             text += f" The CPU thermally throttled {throttled}× during the run."
         self._set_verdict(text, style)
         self.toasts.add_toast(Adw.Toast(title=text.split(":")[0] if ":" in text else text))
         self.progress.set_text("Finished")
+
+    # ---- live limits (read-only root helper started with pkexec)
+    LIMITS_HINT = "Voltage, turbo ratio limits and limit reasons; asks for your password"
+
+    def _on_limits_clicked(self, _btn):
+        if self.limits_proc is not None:
+            self._stop_limits()
+            return
+        try:
+            self.limits_proc = Gio.Subprocess.new(
+                [PKEXEC, sys.executable, LIMITS_HELPER],
+                Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE)
+        except GLib.Error as e:
+            self.toasts.add_toast(Adw.Toast(title=f"Couldn't start: {e.message}"))
+            return
+        self.limits_btn.set_sensitive(False)
+        self.limits_row.set_subtitle("Waiting for authorization…")
+        stream = Gio.DataInputStream.new(self.limits_proc.get_stdout_pipe())
+        stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self._on_limits_line, stream)
+        self.limits_proc.wait_async(None, self._on_limits_exit)
+
+    def _on_limits_line(self, stream, res, _data):
+        try:
+            line, _ = stream.read_line_finish_utf8(res)
+        except GLib.Error:
+            line = None
+        if line is None:
+            return
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            msg = {}
+        if msg.get("type") == "info":
+            self._show_limits_info(msg)
+        elif msg.get("type") == "sample":
+            self.limits_now = {
+                "vid": {int(k): v for k, v in msg.get("vid", {}).items()},
+                "reasons": {int(k): v for k, v in msg.get("reasons", {}).items()},
+            }
+        stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self._on_limits_line, stream)
+
+    def _show_limits_info(self, info):
+        self.limits_info = info
+        self.limits_row.set_subtitle("Active")
+        self.limits_btn.set_label("Disable")
+        self.limits_btn.set_sensitive(True)
+        self.vid_tile.set_visible(True)
+        self.limit_label.set_visible(True)
+        groups = [("Turbo ratio limits (P-cores)", info.get("trl_p"), info.get("trl_p_cores"))]
+        for title, ratios, counts in groups:
+            text = decode_trl(ratios, counts)
+            if text:
+                row = Adw.ActionRow(title=title, subtitle=text, subtitle_selectable=True)
+                row.add_css_class("property")
+                self.sysgrp.add(row)
+                self.trl_rows.append(row)
+        # E-cores: the register gives clocks but not how many active cores each applies to
+        e_ratios = decode_ratios(info.get("trl_e_secondary"))
+        if e_ratios:
+            text = f"up to {e_ratios[0]:.1f} GHz"
+            if len(e_ratios) > 1:
+                text += ", " + ", ".join(f"{r:.1f}" for r in e_ratios[1:]) + \
+                    " GHz as more E-cores are busy"
+            row = Adw.ActionRow(title="Turbo ratio limits (E-cores)", subtitle=text,
+                                subtitle_selectable=True)
+            row.add_css_class("property")
+            self.sysgrp.add(row)
+            self.trl_rows.append(row)
+
+    def _on_limits_exit(self, proc, res):
+        try:
+            proc.wait_finish(res)
+        except GLib.Error:
+            pass
+        failed = not self.limits_info
+        self.limits_proc = None
+        self.limits_info = None
+        self.limits_now = None
+        for row in self.trl_rows:
+            self.sysgrp.remove(row)
+        self.trl_rows = []
+        self.vid_tile.set_visible(False)
+        self.limit_label.set_visible(False)
+        self.limits_btn.set_label("Enable")
+        self.limits_btn.set_sensitive(True)
+        self.limits_row.set_subtitle("Not authorized or not available" if failed
+                                     else self.LIMITS_HINT)
+
+    def _stop_limits(self):
+        if self.limits_proc is not None:
+            # closing its stdin makes the root helper exit by itself
+            self.limits_proc.get_stdin_pipe().close(None)
+
+    def _limits_for(self, phase):
+        """(max VID, OR of limit bits) over the CPUs the phase uses, or all CPUs."""
+        if not self.limits_now:
+            return None, 0
+        cpus = phase.cpus if phase is not None and phase.cpus else None
+        vids = [v for c, v in self.limits_now["vid"].items() if cpus is None or c in cpus]
+        bits = 0
+        for c, b in self.limits_now["reasons"].items():
+            if cpus is None or c in cpus:
+                bits |= b
+        return (max(vids) if vids else None), bits
 
     # ---- analysis
     def _flag_slow_cores(self):
@@ -928,6 +1182,15 @@ class MainWindow(Adw.ApplicationWindow):
         pkg, core, mhz = self.sensors.sample()
         watts = self.sensors.power()
         temps = self.sensors.core_temps()
+        cur = (self.phases[self.idx] if self.running and 0 <= self.idx < len(self.phases)
+               else None)
+        vid, limit_bits = self._limits_for(cur)
+        if self.limits_now:
+            self.v_vid.set_label(f"{vid:.3f} V" if vid else "–")
+            names = reason_names(limit_bits)
+            where = f" ({cur.name})" if cur is not None and cur.cpus else ""
+            self.limit_label.set_label(f"Clock limited by{where}: " + ", ".join(names)
+                                       if names else "Clock not limited")
         if self.v_watts is not None and watts is not None:
             self.v_watts.set_label(f"{watts:.0f} W")
         self.v_pkg.set_label(f"{pkg:.0f} °C" if pkg is not None else "–")
@@ -936,9 +1199,13 @@ class MainWindow(Adw.ApplicationWindow):
         if self.running:
             t = time.time() - self.run_start
             heat = [temps.get(c.core_id) for _, c in self.heat_cores]
-            self.samples.append((t, pkg, core, mhz, watts, self.idx, heat))
+            self.samples.append((t, pkg, core, mhz, watts, self.idx, heat, vid, limit_bits))
             if 0 <= self.idx < len(self.phases):
                 p = self.phases[self.idx]
+                if vid:
+                    p.peak_vid = max(p.peak_vid or 0, vid)
+                for name in reason_names(limit_bits):
+                    p.limit_secs[name] = p.limit_secs.get(name, 0) + 1
                 if temps.get(p.core_id) is not None:
                     p.peak_core_temp = max(p.peak_core_temp or 0, temps[p.core_id])
                 if watts is not None:
@@ -1193,6 +1460,9 @@ class MainWindow(Adw.ApplicationWindow):
             f"Microcode:  {cpuinfo_field('microcode')}",
             f"BIOS:       {read('/sys/class/dmi/id/bios_version')} ({read('/sys/class/dmi/id/bios_date')})",
             f"Kernel:     {os.uname().release}",
+            f"Max clocks: {turbo_summary(self.cores)}",
+            f"Power:      {power_limits()}",
+            f"TjMax:      {tjmax()}",
             f"stress-ng:  {STRESS_NG}",
             f"Preset:     {PRESETS[self.preset_row.get_selected()][0]}",
             f"Workload:   {WORKLOADS[self.workload_row.get_selected()][0]}",
@@ -1247,18 +1517,22 @@ class MainWindow(Adw.ApplicationWindow):
                 w = csv.writer(out)
                 w.writerow(["seconds", "phase", "package_c", "hottest_core_c",
                             "fastest_mhz", "package_w",
-                            *(f"{c.short}_c" for _, c in self.heat_cores)])
-                for t, pkg, core, mhz, watts, idx, heat in self.samples:
+                            *(f"{c.short}_c" for _, c in self.heat_cores),
+                            "vid_v", "limited_by"])
+                for t, pkg, core, mhz, watts, idx, heat, vid, bits in self.samples:
                     name = self.phases[idx].name if 0 <= idx < len(self.phases) else ""
                     w.writerow([f"{t:.1f}", name,
                                 *("" if v is None else f"{v:.1f}"
-                                  for v in (pkg, core, mhz, watts, *heat))])
+                                  for v in (pkg, core, mhz, watts, *heat)),
+                                f"{vid:.4f}" if vid else "",
+                                "; ".join(reason_names(bits))])
             self.toasts.add_toast(Adw.Toast(title=f"Saved {os.path.basename(path)}"))
         except OSError as e:
             self.toasts.add_toast(Adw.Toast(title=f"Couldn't save: {e.strerror}"))
 
     def _on_close(self, *_):
         self._stop("user")
+        self._stop_limits()
         return False
 
 

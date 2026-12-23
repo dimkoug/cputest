@@ -17,6 +17,8 @@ A GNOME desktop app (Python + GTK4/libadwaita) that runs verified [stress-ng](ht
 - **Stop at first error** (on by default): skips the remaining phases once one fails
 - Checks the kernel log for machine-check (MCE) and hardware errors after each phase
 - Counts thermal throttling events per phase
+- **Clock limits** (no admin needed): max clock per core type with the TVB (favoured) cores, PL1/PL2/PL4 power limits and TjMax. In a sweep, favoured cores show whether they reached their TVB clock.
+- **Live limits and voltage** (Intel, optional): click *Enable* in the System panel and enter your password. A small read-only helper (`cpu_limits_helper.py`, started with `pkexec`) reads CPU registers to show core voltage (VID), the turbo ratio limits per active-core count, and what is limiting the clock right now (thermal, PL1/PL2, current, max turbo, etc.). Each phase records its peak voltage and how many seconds each limit was active; both go into the CSV too. The helper only reads, and exits when the app closes.
 - **Per-core temperature heatmap**: one row per physical core over time (Intel `coretemp`), with the core under test highlighted during a sweep. Each sweep result also shows that core's own peak temperature.
 - Live package/core temperature, clock speed, a progress bar and a chart. Package power is shown when the RAPL energy counter is readable (usually root-only).
 - Aborts automatically above a temperature limit (95 °C by default)
