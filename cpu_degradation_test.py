@@ -103,10 +103,19 @@ class Core:
     kind: str         # P-core, E-core or core
     core_id: int      # topology core_id, matches coretemp's "Core N"
     cpus: list        # all logical CPUs (hardware threads) of the core
+    num: int = 0      # number within its kind: P-cores 0..n, E-cores 0..m
 
     @property
     def letter(self):
         return {"P-core": "P", "E-core": "E"}.get(self.kind, "C")
+
+    @property
+    def short(self):
+        return f"{self.letter}{self.num}"
+
+    @property
+    def name(self):
+        return f"{self.kind} {self.num}" if self.kind != "core" else f"Core {self.num}"
 
 
 def physical_cores():
@@ -122,7 +131,8 @@ def physical_cores():
         cpu = cpu_num(d)
         kind = "P-core" if cpu in p_cores else "E-core" if cpu in e_cores else "core"
         core_id = int(read(f"{d}/topology/core_id", "-1") or -1)
-        cores.append(Core(cpu, kind, core_id, sorted(parse_cpulist(siblings))))
+        num = sum(1 for c in cores if c.kind == kind)
+        cores.append(Core(cpu, kind, core_id, sorted(parse_cpulist(siblings)), num))
     return cores
 
 
@@ -487,14 +497,14 @@ class MainWindow(Adw.ApplicationWindow):
         self.progress = Gtk.ProgressBar(show_text=True, text="Idle")
         box.append(self.progress)
 
-        self.chart = Gtk.DrawingArea(vexpand=True, content_height=220 if self.heat_cores else 260)
+        self.chart = Gtk.DrawingArea(vexpand=True, content_height=200 if self.heat_cores else 260)
         self.chart.set_draw_func(self._draw_chart)
         frame = Gtk.Frame(child=self.chart)
         box.append(frame)
 
         self.heat = None
         if self.heat_cores:
-            self.heat = Gtk.DrawingArea(content_height=len(self.heat_cores) * 8 + 34)
+            self.heat = Gtk.DrawingArea(content_height=len(self.heat_cores) * 9 + 34)
             self.heat.set_draw_func(self._draw_heat)
             box.append(Gtk.Frame(child=self.heat))
 
@@ -528,8 +538,8 @@ class MainWindow(Adw.ApplicationWindow):
         for r in range(1, rounds + 1):
             for i, c in enumerate(self.cores):
                 cpus = c.cpus[:tpc]
-                extra = f", {len(cpus)} threads" if len(cpus) > 1 else ""
-                name = (f"Round {r} · " if rounds > 1 else "") + f"Core {i} ({c.kind}{extra})"
+                extra = f" ({len(cpus)} threads)" if len(cpus) > 1 else ""
+                name = (f"Round {r} · " if rounds > 1 else "") + f"{c.name}{extra}"
                 phases.append(Phase(name, len(cpus), taskset=c.cpu, cpus=cpus,
                                     core=i, kind=c.kind, core_id=c.core_id))
         return phases
@@ -817,7 +827,7 @@ class MainWindow(Adw.ApplicationWindow):
             style = "warning"
         elif "slow" in st:
             slow = [p for p in self.phases if p.status == "slow"]
-            names = ", ".join(sorted({f"core {p.core} ({p.kind})" for p in slow}))
+            names = ", ".join(sorted({self.cores[p.core].name for p in slow}))
             text = (f"PASSED with a warning: no errors, but {names} ran more than "
                     f"{(1 - SLOW_CORE) * 100:.0f}% slower than other cores of the same type. "
                     "That can be normal (boost differences), or an early sign of a weak core.")
@@ -1124,15 +1134,15 @@ class MainWindow(Adw.ApplicationWindow):
         if self.running and 0 <= self.idx < len(self.phases):
             active = self.phases[self.idx].core
         # label every few rows (rows are too thin to label each), plus the tested core
-        cr.set_font_size(9)
-        every = max(1, math.ceil(11 / row_h))
+        cr.set_font_size(8)
+        every = max(1, math.ceil(8.5 / row_h))
         for r, (i, c) in enumerate(self.heat_cores):
             first_of_kind = r == 0 or self.heat_cores[r - 1][1].kind != c.kind
             if not (i == active or first_of_kind or r % every == 0):
                 continue
             if i != active and active is not None and abs(r - self._heat_row(active)) < every:
                 continue  # keep clear of the highlighted label
-            label = f"{c.letter}{i}"
+            label = c.short
             ink(1.0 if i == active else 0.55)
             y = mt + r * row_h + row_h / 2 + 3
             cr.move_to(ml - 6 - cr.text_extents(label).width, y)
@@ -1237,7 +1247,7 @@ class MainWindow(Adw.ApplicationWindow):
                 w = csv.writer(out)
                 w.writerow(["seconds", "phase", "package_c", "hottest_core_c",
                             "fastest_mhz", "package_w",
-                            *(f"core{i}_{c.letter}_c" for i, c in self.heat_cores)])
+                            *(f"{c.short}_c" for _, c in self.heat_cores)])
                 for t, pkg, core, mhz, watts, idx, heat in self.samples:
                     name = self.phases[idx].name if 0 <= idx < len(self.phases) else ""
                     w.writerow([f"{t:.1f}", name,
