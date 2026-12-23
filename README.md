@@ -2,7 +2,7 @@
 
 A GNOME desktop app (Python + GTK4/libadwaita) that runs verified [stress-ng](https://github.com/ColinIanKing/stress-ng) workloads to detect CPU instability or degradation, for example on Intel 13th/14th-gen Raptor Lake chips.
 
-![CPU Degradation Test after a passing Standard run on an i9-13900K](docs/screenshot.png)
+![CPU Degradation Test after a passing Standard run with variable load on an i9-13900K](docs/screenshot.png)
 
 ## Features
 
@@ -21,7 +21,7 @@ A GNOME desktop app (Python + GTK4/libadwaita) that runs verified [stress-ng](ht
 - Aborts automatically above a temperature limit (95 °C by default)
 - Per-phase pass/fail with ops/s, peak temperature, clock and power, plus an overall verdict
 - **Slow core detection**: in a per-core sweep, a core more than 10% slower than the median of its type (P or E) is flagged
-- **Run history**: each complete run's ops/s is saved to `~/.local/share/cpu-degradation-test/history.json`. The next identical run (same CPU, preset, workload, data set, load and duration) shows the change per phase and overall, so you can track degradation over time.
+- **Run history**: each complete steady-load run's ops/s is saved to `~/.local/share/cpu-degradation-test/history.json`. The next identical run (same CPU, preset, workload, data set, load and duration) shows the change per phase and overall, so you can track degradation over time.
 - Saves a text report, and exports the sensor log as CSV
 
 ## Requirements

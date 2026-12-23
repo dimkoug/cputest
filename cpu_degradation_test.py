@@ -820,9 +820,11 @@ class MainWindow(Adw.ApplicationWindow):
         }
 
     def _compare_history(self):
-        """Compare ops/s with the last identical run, then record this one."""
-        if not self.phases or any(p.status not in ("passed", "slow") or not p.ops_per_sec
-                                  for p in self.phases):
+        """Compare ops/s with the last identical run, then record this one.
+
+        Steady load only: random idle bursts make variable-load ops/s incomparable."""
+        if self.load_mode != "steady" or not self.phases or any(
+                p.status not in ("passed", "slow") or not p.ops_per_sec for p in self.phases):
             return
         try:
             with open(HISTORY_FILE) as f:
