@@ -9,14 +9,20 @@ A GNOME desktop app (Python + GTK4/libadwaita) that runs verified [stress-ng](ht
 - **Presets**
   - *Standard*: light load (2 threads, high boost), then full load
   - *Thorough*: thread ladder (1, 2, 4, 8, half, all)
-  - *Per-core sweep*: one thread pinned to each physical core in turn, to pinpoint a bad core (P/E cores labelled on hybrid CPUs)
-- **Workloads**: mixed CPU math (`--cpu-method all`) or AVX-heavy matrix math
+  - *Per-core sweep*: one thread pinned to each physical core in turn, to pinpoint a bad core (P/E cores labelled on hybrid CPUs). Set *Rounds* to cycle through the cores several times, like OCCT's core cycling.
+- **Workloads**: mixed CPU math, AVX-heavy matrix math, vector floating point, 3D matrix (cache + memory), memory (70% of free RAM), or CPU + memory combined
+- **Data set** (matrix workloads): small (in cache), medium (fills L3) or large (spills to RAM), as in OCCT
+- **Load**: *Steady*, or *Variable*, which pauses and resumes the load in random 0.2–4 s bursts to stress the voltage regulation with load transients (needs `setsid`)
 - Every result is checked with `--verify`, so wrong answers count as failures, not just crashes
+- **Stop at first error** (on by default): skips the remaining phases once one fails
 - Checks the kernel log for machine-check (MCE) and hardware errors after each phase
-- Live package/core temperature, clock speed, a progress bar and a chart
+- Counts thermal throttling events per phase
+- Live package/core temperature, clock speed, a progress bar and a chart. Package power is shown when the RAPL energy counter is readable (usually root-only).
 - Aborts automatically above a temperature limit (95 °C by default)
-- Per-phase pass/fail with ops/s, peak temperature and clock, plus an overall verdict
-- Saves a text report
+- Per-phase pass/fail with ops/s, peak temperature, clock and power, plus an overall verdict
+- **Slow core detection**: in a per-core sweep, a core more than 10% slower than the median of its type (P or E) is flagged
+- **Run history**: each complete run's ops/s is saved to `~/.local/share/cpu-degradation-test/history.json`. The next identical run (same CPU, preset, workload, data set, load and duration) shows the change per phase and overall, so you can track degradation over time.
+- Saves a text report, and exports the sensor log as CSV
 
 ## Requirements
 
@@ -39,4 +45,5 @@ To add it to your app menu, edit the `Exec=` path in `local.CpuDegradationTest.d
 - **PASSED**: no verification errors or machine-check errors. A pass is a good sign, not proof: for confidence, run longer tests (overnight).
 - **FAILED**: the CPU computed wrong results or logged machine-check errors, a sign of instability or degradation. Check the BIOS settings (Intel default profile, latest microcode) and retest. If it still fails, consider an RMA.
 - **Too hot**: the run was aborted at the temperature limit. That points to cooling, not degradation.
-- In the per-core sweep, a core whose ops/s falls well behind others of the same type is worth a closer look.
+- **Slow** (per-core sweep): the core passed, but ran well behind others of the same type. Small differences are normal (favoured cores boost higher); a big or growing gap is worth a closer look.
+- **vs last run**: a performance drop of more than about 5% in an identical test can mean degradation, but also a BIOS, microcode, cooling or background-load change. Close other apps before comparing.

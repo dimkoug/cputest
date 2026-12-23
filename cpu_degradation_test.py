@@ -5,9 +5,12 @@ Runs verified stress-ng workloads in phases (light load, thread ladder, or a
 per-core sweep), watches temperatures and clocks, checks the kernel log for
 machine-check errors, and gives a pass/fail verdict.
 """
+import csv
 import glob
+import json
 import math
 import os
+import random
 import re
 import shutil
 import signal
@@ -24,13 +27,16 @@ from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
 
 APP_ID = "local.CpuDegradationTest"
 STRESS_NG = shutil.which("stress-ng")
+SETSID = shutil.which("setsid")
+HISTORY_FILE = os.path.join(GLib.get_user_data_dir(), "cpu-degradation-test", "history.json")
+SLOW_CORE = 0.90  # flag a core below 90% of the median of its kind
 
 KERNEL_FAIL = re.compile(r"mce:|machine check|hardware error", re.I)
 KERNEL_WARN = re.compile(r"segfault|general protection|traps:|invalid opcode|throttl", re.I)
 RE_FAILED = re.compile(r"\bfailed: (\d+)")
 RE_FAIL_LINE = re.compile(r"stress-ng: fail:")
 RE_METRIC = re.compile(
-    r"metrc:\s+\[\d+\]\s+(\w+)\s+(\d+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)"
+    r"metrc:\s+\[\d+\]\s+([\w-]+)\s+(\d+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)"
 )
 
 PRESETS = [
@@ -41,6 +47,20 @@ PRESETS = [
 WORKLOADS = [
     ("Mixed CPU math (all methods)", "cpu"),
     ("Matrix math (AVX-heavy)", "matrix"),
+    ("Vector floating point (SSE/AVX)", "vecfp"),
+    ("3D matrix math (cache + memory)", "matrix-3d"),
+    ("Memory (RAM, 70% of free)", "vm"),
+    ("CPU + memory combined", "combined"),
+]
+# OCCT-style data set: small stays in cache, large spills to RAM
+DATASETS = [
+    ("Small (in cache)", 128, 32),
+    ("Medium (fills L3)", 512, 64),
+    ("Large (spills to RAM)", 1024, 128),
+]
+LOAD_MODES = [
+    ("Steady", "steady"),
+    ("Variable (load transients)", "variable"),
 ]
 
 
@@ -110,6 +130,20 @@ class Sensors:
         hw_max = [int(read(f, "0")) for f in
                   glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq")]
         self.max_mhz = max(hw_max, default=0) / 1000 or 6000
+        self.throttle_files = glob.glob(
+            "/sys/devices/system/cpu/cpu[0-9]*/thermal_throttle/core_throttle_total_time_ms")
+        self.throttle_files += glob.glob(
+            "/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_total_time_ms")
+        # RAPL package energy; usually root-only, so power is shown only when readable
+        self.energy_file = None
+        for f in ("/sys/class/powercap/intel-rapl:0/energy_uj",
+                  "/sys/class/powercap/amd-rapl:0/energy_uj"):
+            if read(f).isdigit():
+                self.energy_file = f
+                break
+        self.energy_max = int(read(os.path.join(os.path.dirname(self.energy_file or "/"),
+                                                "max_energy_range_uj"), "0") or 0)
+        self._last_energy = None
 
     @staticmethod
     def _max(files, scale):
@@ -125,6 +159,30 @@ class Sensors:
         pkg = self._max(self.pkg_files, 1000)
         core = self._max(self.core_files, 1000)
         return (pkg if pkg is not None else core), core, self._max(self.freq_files, 1000)
+
+    def power(self):
+        """Package watts since the last call, or None."""
+        if not self.energy_file:
+            return None
+        try:
+            e, t = int(read(self.energy_file)), time.monotonic()
+        except ValueError:
+            return None
+        last, self._last_energy = self._last_energy, (e, t)
+        if last is None or t <= last[1]:
+            return None
+        de = e - last[0]
+        if de < 0:
+            de += self.energy_max
+        return de / 1e6 / (t - last[1])
+
+    def throttle(self):
+        """(events, total ms) of thermal throttling so far, summed over CPUs."""
+        count = ms = 0
+        for f in self.throttle_files:
+            ms += int(read(f, "0") or 0)
+            count += int(read(f.replace("total_time_ms", "count"), "0") or 0)
+        return count, ms
 
     @staticmethod
     def cpu_mhz(cpu):
@@ -148,6 +206,14 @@ class Phase:
     ops_per_sec: float | None = None
     peak_temp: float | None = None
     peak_mhz: float | None = None
+    peak_watts: float | None = None
+    core: int | None = None
+    kind: str = ""
+    throttle_start: tuple = (0, 0)
+    throttle_events: int = 0
+    throttle_ms: int = 0
+    slow_pct: float | None = None
+    delta_pct: float | None = None
     exit_code: int | None = None
     started: float = 0.0
     ended: float = 0.0
@@ -166,6 +232,14 @@ class Phase:
             bits.append(f"peak {self.peak_temp:.0f}°C")
         if self.peak_mhz is not None:
             bits.append(f"{self.peak_mhz / 1000:.2f} GHz")
+        if self.peak_watts is not None:
+            bits.append(f"{self.peak_watts:.0f} W")
+        if self.throttle_events:
+            bits.append(f"throttled {self.throttle_events}× ({self.throttle_ms / 1000:.1f} s)")
+        if self.slow_pct is not None:
+            bits.append(f"{self.slow_pct:.0f}% slower than other {self.kind}s")
+        if self.delta_pct is not None:
+            bits.append(f"{self.delta_pct:+.1f}% vs last run")
         if self.failures or self.fail_lines:
             bits.append(f"{max(self.failures, len(self.fail_lines))} verify errors")
         if self.kernel_fail:
@@ -183,6 +257,7 @@ STATUS_STYLE = {
     "stopped": ("Stopped", "dim-label"),
     "overheat": ("Too hot", "warning"),
     "error": ("Error", "warning"),
+    "slow": ("Slow", "warning"),
 }
 
 
@@ -201,8 +276,12 @@ class MainWindow(Adw.ApplicationWindow):
         self.sensors = Sensors()
         self.cores = physical_cores()
         self.phases: list[Phase] = []
-        self.samples = []  # (t, pkg, core, mhz)
+        self.samples = []  # (t, pkg, core, mhz, watts, phase index)
         self.proc = None
+        self.pgid = None
+        self.var_timer = 0
+        self.paused = False
+        self.comparison = None
         self.running = False
         self.stop_reason = None
         self.run_start = 0.0
@@ -239,6 +318,10 @@ class MainWindow(Adw.ApplicationWindow):
                                    tooltip_text="Save report", sensitive=False)
         self.save_btn.connect("clicked", self._on_save_clicked)
         header.pack_end(self.save_btn)
+        self.csv_btn = Gtk.Button(icon_name="x-office-spreadsheet-symbolic",
+                                  tooltip_text="Export sensor log (CSV)", sensitive=False)
+        self.csv_btn.connect("clicked", self._on_csv_clicked)
+        header.pack_end(self.csv_btn)
         return header
 
     def _build_body(self):
@@ -277,17 +360,37 @@ class MainWindow(Adw.ApplicationWindow):
         plan.add(self.preset_row)
         self.workload_row = Adw.ComboRow(title="Workload",
                                          model=Gtk.StringList.new([w[0] for w in WORKLOADS]))
+        self.workload_row.connect("notify::selected", self._on_plan_changed)
         plan.add(self.workload_row)
-        self.minutes_row = Adw.SpinRow.new_with_range(1, 240, 1)
+        self.dataset_row = Adw.ComboRow(title="Data set",
+                                        model=Gtk.StringList.new([d[0] for d in DATASETS]))
+        self.dataset_row.set_selected(1)
+        plan.add(self.dataset_row)
+        self.load_row = Adw.ComboRow(title="Load",
+                                     model=Gtk.StringList.new([m[0] for m in LOAD_MODES]))
+        self.load_row.connect("notify::selected", self._on_plan_changed)
+        self.load_row.set_sensitive(SETSID is not None)
+        plan.add(self.load_row)
+        self.minutes_row = Adw.SpinRow.new_with_range(0.5, 240, 0.5)
+        self.minutes_row.set_digits(1)
         self.minutes_row.set_title("Minutes per phase")
         self.minutes_row.set_value(PRESETS[0][1])
         self.minutes_row.connect("notify::value", self._on_plan_changed)
         plan.add(self.minutes_row)
+        self.rounds_row = Adw.SpinRow.new_with_range(1, 50, 1)
+        self.rounds_row.set_title("Rounds")
+        self.rounds_row.set_subtitle("Cycle through all cores this many times")
+        self.rounds_row.connect("notify::value", self._on_plan_changed)
+        plan.add(self.rounds_row)
         self.limit_row = Adw.SpinRow.new_with_range(70, 105, 1)
         self.limit_row.set_title("Abort above (°C)")
         self.limit_row.set_subtitle("Stops the test if the package stays this hot for 3 s")
         self.limit_row.set_value(95)
         plan.add(self.limit_row)
+        self.stop_err_row = Adw.SwitchRow(title="Stop at first error",
+                                          subtitle="Skip the remaining phases once one fails",
+                                          active=True)
+        plan.add(self.stop_err_row)
         self.kernel_row = Adw.SwitchRow(title="Check kernel log",
                                         subtitle="Look for machine-check (MCE) errors",
                                         active=True)
@@ -328,8 +431,14 @@ class MainWindow(Adw.ApplicationWindow):
         t2, self.v_core = self._tile("Hottest core")
         t3, self.v_mhz = self._tile("Fastest core clock")
         t4, self.v_time = self._tile("Elapsed / remaining")
-        for t in (t1, t2, t3, t4):
+        for t in (t1, t2, t3):
             tiles.append(t)
+        if self.sensors.energy_file:
+            t5, self.v_watts = self._tile("Package power")
+            tiles.append(t5)
+        else:
+            self.v_watts = None
+        tiles.append(t4)
         box.append(tiles)
 
         self.progress = Gtk.ProgressBar(show_text=True, text="Idle")
@@ -363,22 +472,38 @@ class MainWindow(Adw.ApplicationWindow):
         if preset == 1:
             ladder = sorted({t for t in (1, 2, 4, 8, n // 2, n) if 1 <= t <= n})
             return [Phase(f"{t} thread{'s' if t > 1 else ''}", t) for t in ladder]
-        return [Phase(f"Core {i} ({kind})", 1, taskset=cpu)
+        rounds = int(self.rounds_row.get_value())
+        return [Phase((f"Round {r} · " if rounds > 1 else "") + f"Core {i} ({kind})", 1,
+                      taskset=cpu, core=i, kind=kind)
+                for r in range(1, rounds + 1)
                 for i, (cpu, kind) in enumerate(self.cores)]
+
+    def _phase_seconds(self):
+        return max(1, round(self.minutes_row.get_value() * 60))
 
     def _on_plan_changed(self, *_):
         if self.running:
             return
         sweep = self.preset_row.get_selected() == 2
         self.minutes_row.set_title("Minutes per core" if sweep else "Minutes per phase")
+        self.rounds_row.set_visible(sweep)
+        workload = WORKLOADS[self.workload_row.get_selected()][1]
+        self.dataset_row.set_sensitive(workload in ("matrix", "matrix-3d"))
+        if LOAD_MODES[self.load_row.get_selected()][1] == "variable":
+            self.load_row.set_subtitle("Bursts of full load and idle, every 0.2–4 s")
+        else:
+            self.load_row.set_subtitle("" if SETSID else "Variable load needs setsid (util-linux)")
         n = len(self._build_phases())
-        total = n * int(self.minutes_row.get_value()) * 60
+        total = n * self._phase_seconds()
         self.minutes_row.set_subtitle(f"{n} phases · {fmt_dur(total)} total")
 
     def _set_controls(self, running):
-        for w in (self.preset_row, self.workload_row, self.minutes_row,
-                  self.limit_row, self.kernel_row):
+        for w in (self.preset_row, self.workload_row, self.minutes_row, self.rounds_row,
+                  self.limit_row, self.stop_err_row, self.kernel_row):
             w.set_sensitive(not running)
+        self.load_row.set_sensitive(not running and SETSID is not None)
+        workload = WORKLOADS[self.workload_row.get_selected()][1]
+        self.dataset_row.set_sensitive(not running and workload in ("matrix", "matrix-3d"))
         if running:
             self.start_btn.set_label("Stop")
             self.start_btn.remove_css_class("suggested-action")
@@ -388,6 +513,7 @@ class MainWindow(Adw.ApplicationWindow):
             self.start_btn.remove_css_class("destructive-action")
             self.start_btn.add_css_class("suggested-action")
         self.save_btn.set_sensitive(not running and bool(self.phases))
+        self.csv_btn.set_sensitive(not running and bool(self.samples))
 
     # ---- run control
     def _on_start_clicked(self, _btn):
@@ -398,9 +524,13 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _start(self):
         self.phases = self._build_phases()
-        self.phase_seconds = int(self.minutes_row.get_value()) * 60
+        self.phase_seconds = self._phase_seconds()
         self.total_seconds = self.phase_seconds * len(self.phases)
         self.workload = WORKLOADS[self.workload_row.get_selected()][1]
+        self.dataset = DATASETS[self.dataset_row.get_selected()]
+        self.load_mode = LOAD_MODES[self.load_row.get_selected()][1] if SETSID else "steady"
+        self.comparison = None
+        self.sensors.power()  # prime the energy counter
         self.samples.clear()
         self.results.remove_all()
         for p in self.phases:
@@ -424,17 +554,58 @@ class MainWindow(Adw.ApplicationWindow):
             return
         self.stop_reason = reason
         if self.proc is not None:
+            self._cancel_variable()
             self.proc.send_signal(signal.SIGINT)
 
     def _command(self, phase):
-        if self.workload == "matrix":
-            args = ["--matrix", str(phase.threads), "--matrix-method", "all"]
-        else:
-            args = ["--cpu", str(phase.threads), "--cpu-method", "all"]
+        n = str(phase.threads)
+        _, msize, m3size = self.dataset
+        args = {
+            "cpu": ["--cpu", n, "--cpu-method", "all"],
+            "matrix": ["--matrix", n, "--matrix-method", "all", "--matrix-size", str(msize)],
+            "vecfp": ["--vecfp", n],
+            "matrix-3d": ["--matrix-3d", n, "--matrix-3d-method", "all",
+                          "--matrix-3d-size", str(m3size)],
+            "vm": ["--vm", n, "--vm-bytes", "70%", "--vm-method", "all"],
+            "combined": ["--cpu", n, "--cpu-method", "all",
+                         "--vm", str(max(1, phase.threads // 2)), "--vm-bytes", "50%",
+                         "--vm-method", "all"],
+        }[self.workload]
         cmd = [STRESS_NG, *args, "--verify", "--metrics-brief", "-t", f"{self.phase_seconds}s"]
         if phase.taskset is not None:
             cmd += ["--taskset", str(phase.taskset)]
+        if self.load_mode == "variable":
+            # own process group, so the whole stress-ng tree can be paused and resumed
+            cmd = [SETSID, *cmd]
         return cmd
+
+    # ---- variable load: pause/resume the stress-ng group to create load transients
+    def _schedule_variable(self):
+        delay = random.uniform(0.2, 1.5) if self.paused else random.uniform(1.0, 4.0)
+        self.var_timer = GLib.timeout_add(int(delay * 1000), self._toggle_variable)
+
+    def _toggle_variable(self):
+        self.var_timer = 0
+        if self.pgid is None:
+            return GLib.SOURCE_REMOVE
+        self.paused = not self.paused
+        try:
+            os.killpg(self.pgid, signal.SIGSTOP if self.paused else signal.SIGCONT)
+        except OSError:
+            return GLib.SOURCE_REMOVE
+        self._schedule_variable()
+        return GLib.SOURCE_REMOVE
+
+    def _cancel_variable(self):
+        if self.var_timer:
+            GLib.source_remove(self.var_timer)
+            self.var_timer = 0
+        if self.pgid is not None and self.paused:
+            try:
+                os.killpg(self.pgid, signal.SIGCONT)
+            except OSError:
+                pass
+        self.paused = False
 
     def _next_phase(self):
         self.idx += 1
@@ -444,10 +615,12 @@ class MainWindow(Adw.ApplicationWindow):
         phase = self.phases[self.idx]
         phase.status = "running"
         phase.started = time.time()
+        phase.throttle_start = self.sensors.throttle()
         self._update_row(phase)
         cmd = self._command(phase)
+        shown = cmd[2:] if cmd[0] == SETSID else cmd[1:]
         self._log(f"\n=== Phase {self.idx + 1}/{len(self.phases)}: {phase.name} ===\n$ "
-                  + " ".join(cmd[1:]) + "\n")
+                  + " ".join(shown) + "\n")
         try:
             self.proc = Gio.Subprocess.new(
                 cmd, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
@@ -458,6 +631,10 @@ class MainWindow(Adw.ApplicationWindow):
             self.stop_reason = "error"
             self._finish()
             return
+        if self.load_mode == "variable":
+            self.pgid = int(self.proc.get_identifier())
+            self.paused = False
+            self._schedule_variable()
         state = {"eof": False, "exited": False, "buf": b""}
         stream = self.proc.get_stdout_pipe()
         stream.read_bytes_async(65536, GLib.PRIORITY_DEFAULT, None, self._on_chunk, phase, state)
@@ -493,6 +670,8 @@ class MainWindow(Adw.ApplicationWindow):
             phase.exit_code = proc.get_exit_status()
         elif proc.get_if_signaled():
             phase.exit_code = -proc.get_term_sig()
+        self._cancel_variable()
+        self.pgid = None
         state["exited"] = True
         self._maybe_done(phase, state)
 
@@ -502,7 +681,15 @@ class MainWindow(Adw.ApplicationWindow):
         if RE_FAIL_LINE.search(line):
             phase.fail_lines.append(line.strip())
         if m := RE_METRIC.search(line):
-            phase.ops_per_sec = float(m.group(6))
+            # combined workloads print one row per stressor: add them up
+            ops = float(m.group(6))
+            phase.ops_per_sec = ops if phase.ops_per_sec is None else phase.ops_per_sec + ops
+        if (phase.failures or phase.fail_lines) and self._stop_on_error():
+            self._log("\n!!! Error detected, stopping the test.\n")
+            self._stop("failure")
+
+    def _stop_on_error(self):
+        return self.stop_err_row.get_active() and not self.stop_reason
 
     def _check_kernel(self, phase):
         if not self.kernel_row.get_active():
@@ -527,7 +714,12 @@ class MainWindow(Adw.ApplicationWindow):
             return
         self.proc = None
         phase.ended = time.time()
+        count, ms = self.sensors.throttle()
+        phase.throttle_events = count - phase.throttle_start[0]
+        phase.throttle_ms = ms - phase.throttle_start[1]
         self._check_kernel(phase)
+        if phase.kernel_fail and self._stop_on_error():
+            self.stop_reason = "failure"
         if phase.failures or phase.fail_lines or phase.kernel_fail or phase.exit_code == 2:
             phase.status = "failed"
         elif self.stop_reason == "user":
@@ -544,6 +736,8 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _finish(self):
         self.running = False
+        self._flag_slow_cores()
+        self._compare_history()
         self._set_controls(False)
         st = [p.status for p in self.phases]
         failed = [p for p in self.phases if p.status == "failed"]
@@ -558,11 +752,18 @@ class MainWindow(Adw.ApplicationWindow):
                     "problem; it doesn't prove degradation.")
             style = "warning"
         elif "stopped" in st or "pending" in st:
-            done = st.count("passed")
+            done = st.count("passed") + st.count("slow")
             text = f"Stopped early: {done} of {len(st)} phases passed, the rest didn't run."
             style = "dim-label"
         elif "error" in st:
             text = "stress-ng reported an error. Check the log."
+            style = "warning"
+        elif "slow" in st:
+            slow = [p for p in self.phases if p.status == "slow"]
+            names = ", ".join(sorted({f"core {p.core} ({p.kind})" for p in slow}))
+            text = (f"PASSED with a warning: no errors, but {names} ran more than "
+                    f"{(1 - SLOW_CORE) * 100:.0f}% slower than other cores of the same type. "
+                    "That can be normal (boost differences), or an early sign of a weak core.")
             style = "warning"
         else:
             peak = max((p.peak_temp or 0) for p in self.phases)
@@ -571,21 +772,104 @@ class MainWindow(Adw.ApplicationWindow):
             style = "success"
             if warn:
                 text += f" ({warn} unrelated-looking kernel warnings; see the log.)"
+        if self.comparison:
+            date, pct = self.comparison
+            text += f" Performance: {pct:+.1f}% vs the same test on {date}."
+            if pct <= -5:
+                text += (" A drop this large can mean degradation, or a change in BIOS, "
+                         "microcode, cooling or background load.")
+        throttled = sum(p.throttle_events for p in self.phases)
+        if throttled:
+            text += f" The CPU thermally throttled {throttled}× during the run."
         self._set_verdict(text, style)
         self.toasts.add_toast(Adw.Toast(title=text.split(":")[0] if ":" in text else text))
         self.progress.set_text("Finished")
 
+    # ---- analysis
+    def _flag_slow_cores(self):
+        """Per-core sweep: flag cores well below the median of their own kind."""
+        swept = [p for p in self.phases if p.core is not None and p.status == "passed"
+                 and p.ops_per_sec]
+        per_core = {}
+        for p in swept:
+            per_core.setdefault((p.core, p.kind), []).append(p.ops_per_sec)
+        by_kind = {}
+        for (core, kind), ops in per_core.items():
+            by_kind.setdefault(kind, []).append((core, sum(ops) / len(ops)))
+        for kind, cores in by_kind.items():
+            if len(cores) < 3:
+                continue
+            vals = sorted(v for _, v in cores)
+            median = vals[len(vals) // 2]
+            slow = {c: (1 - v / median) * 100 for c, v in cores if v < SLOW_CORE * median}
+            for p in swept:
+                if p.kind == kind and p.core in slow:
+                    p.status = "slow"
+                    p.slow_pct = slow[p.core]
+                    self._update_row(p)
+
+    def _history_key(self):
+        return {
+            "cpu": cpuinfo_field("model name"),
+            "preset": PRESETS[self.preset_row.get_selected()][0],
+            "workload": self.workload,
+            "dataset": self.dataset[0] if self.workload in ("matrix", "matrix-3d") else "",
+            "load": self.load_mode,
+            "seconds": self.phase_seconds,
+            "phases": [p.name for p in self.phases],
+        }
+
+    def _compare_history(self):
+        """Compare ops/s with the last identical run, then record this one."""
+        if not self.phases or any(p.status not in ("passed", "slow") or not p.ops_per_sec
+                                  for p in self.phases):
+            return
+        try:
+            with open(HISTORY_FILE) as f:
+                history = json.load(f)
+        except (OSError, ValueError):
+            history = []
+        key = self._history_key()
+        prev = next((h for h in reversed(history) if h.get("key") == key), None)
+        if prev:
+            deltas = []
+            for p, old in zip(self.phases, prev["ops"]):
+                if old:
+                    p.delta_pct = (p.ops_per_sec / old - 1) * 100
+                    deltas.append(p.delta_pct)
+                    self._update_row(p)
+            if deltas:
+                self.comparison = (prev["date"], sum(deltas) / len(deltas))
+        history.append({
+            "date": time.strftime("%Y-%m-%d %H:%M", time.localtime(self.run_start)),
+            "microcode": cpuinfo_field("microcode"),
+            "bios": read("/sys/class/dmi/id/bios_version"),
+            "key": key,
+            "ops": [p.ops_per_sec for p in self.phases],
+        })
+        try:
+            os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
+            with open(HISTORY_FILE, "w") as f:
+                json.dump(history[-200:], f, indent=1)
+        except OSError as e:
+            self._log(f"(couldn't save run history: {e.strerror})\n")
+
     # ---- live updates
     def _tick(self):
         pkg, core, mhz = self.sensors.sample()
+        watts = self.sensors.power()
+        if self.v_watts is not None and watts is not None:
+            self.v_watts.set_label(f"{watts:.0f} W")
         self.v_pkg.set_label(f"{pkg:.0f} °C" if pkg is not None else "–")
         self.v_core.set_label(f"{core:.0f} °C" if core is not None else "–")
         self.v_mhz.set_label(f"{mhz / 1000:.2f} GHz" if mhz else "–")
         if self.running:
             t = time.time() - self.run_start
-            self.samples.append((t, pkg, core, mhz))
+            self.samples.append((t, pkg, core, mhz, watts, self.idx))
             if 0 <= self.idx < len(self.phases):
                 p = self.phases[self.idx]
+                if watts is not None:
+                    p.peak_watts = max(p.peak_watts or 0, watts)
                 hot = core if core is not None else pkg
                 if hot is not None:
                     p.peak_temp = max(p.peak_temp or 0, pkg or 0, hot)
@@ -593,8 +877,9 @@ class MainWindow(Adw.ApplicationWindow):
                 if own:
                     p.peak_mhz = max(p.peak_mhz or 0, own)
                 left = self.phase_seconds - (time.time() - p.started)
-                self.progress.set_text(
-                    f"Phase {self.idx + 1}/{len(self.phases)}: {p.name} · {fmt_dur(left)} left")
+                idle = " · idle burst" if self.paused else ""
+                self.progress.set_text(f"Phase {self.idx + 1}/{len(self.phases)}: {p.name}"
+                                       f" · {fmt_dur(left)} left{idle}")
             self.progress.set_fraction(min(1.0, t / self.total_seconds))
             self.v_time.set_label(f"{fmt_dur(t)} / {fmt_dur(self.total_seconds - t)}")
             limit = self.limit_row.get_value()
@@ -731,6 +1016,8 @@ class MainWindow(Adw.ApplicationWindow):
             f"stress-ng:  {STRESS_NG}",
             f"Preset:     {PRESETS[self.preset_row.get_selected()][0]}",
             f"Workload:   {WORKLOADS[self.workload_row.get_selected()][0]}",
+            f"Data set:   {self.dataset[0]}",
+            f"Load:       {self.load_mode}",
             f"Per phase:  {fmt_dur(self.phase_seconds)}",
             "",
             f"VERDICT: {self.verdict_text}",
@@ -761,6 +1048,30 @@ class MainWindow(Adw.ApplicationWindow):
             with open(f.get_path(), "w") as out:
                 out.write(self._report())
             self.toasts.add_toast(Adw.Toast(title=f"Saved {os.path.basename(f.get_path())}"))
+        except OSError as e:
+            self.toasts.add_toast(Adw.Toast(title=f"Couldn't save: {e.strerror}"))
+
+    def _on_csv_clicked(self, _btn):
+        dialog = Gtk.FileDialog(
+            title="Export sensor log",
+            initial_name=time.strftime("cpu-test-%Y%m%d-%H%M.csv", time.localtime(self.run_start)))
+        dialog.save(self, None, self._on_csv_done)
+
+    def _on_csv_done(self, dialog, res):
+        try:
+            path = dialog.save_finish(res).get_path()
+        except GLib.Error:
+            return
+        try:
+            with open(path, "w", newline="") as out:
+                w = csv.writer(out)
+                w.writerow(["seconds", "phase", "package_c", "hottest_core_c",
+                            "fastest_mhz", "package_w"])
+                for t, pkg, core, mhz, watts, idx in self.samples:
+                    name = self.phases[idx].name if 0 <= idx < len(self.phases) else ""
+                    w.writerow([f"{t:.1f}", name,
+                                *("" if v is None else f"{v:.1f}" for v in (pkg, core, mhz, watts))])
+            self.toasts.add_toast(Adw.Toast(title=f"Saved {os.path.basename(path)}"))
         except OSError as e:
             self.toasts.add_toast(Adw.Toast(title=f"Couldn't save: {e.strerror}"))
 
