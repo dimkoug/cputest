@@ -9,7 +9,7 @@ A GNOME desktop app (Python + GTK4/libadwaita) that runs verified [stress-ng](ht
 - **Presets**
   - *Standard*: light load (2 threads, high boost), then full load
   - *Thorough*: thread ladder (1, 2, 4, 8, half, all)
-  - *Per-core sweep*: one thread pinned to each physical core in turn, to pinpoint a bad core (P/E cores labelled on hybrid CPUs). Set *Rounds* to cycle through the cores several times, like OCCT's core cycling.
+  - *Per-core sweep*: one thread pinned to each physical core in turn, to pinpoint a bad core (P/E cores labelled on hybrid CPUs). Set *Rounds* to cycle through the cores several times, like OCCT's core cycling. Set *Threads per core* to 2 to also load each P-core's second (Hyper-Threading) thread.
 - **Workloads**: mixed CPU math, AVX-heavy matrix math, vector floating point, 3D matrix (cache + memory), memory (70% of free RAM), or CPU + memory combined
 - **Data set** (matrix workloads): small (in cache), medium (fills L3) or large (spills to RAM), as in OCCT
 - **Load**: *Steady*, or *Variable*, which pauses and resumes the load in random 0.2–4 s bursts to stress the voltage regulation with load transients (needs `setsid`)
@@ -17,12 +17,13 @@ A GNOME desktop app (Python + GTK4/libadwaita) that runs verified [stress-ng](ht
 - **Stop at first error** (on by default): skips the remaining phases once one fails
 - Checks the kernel log for machine-check (MCE) and hardware errors after each phase
 - Counts thermal throttling events per phase
+- **Per-core temperature heatmap**: one row per physical core over time (Intel `coretemp`), with the core under test highlighted during a sweep. Each sweep result also shows that core's own peak temperature.
 - Live package/core temperature, clock speed, a progress bar and a chart. Package power is shown when the RAPL energy counter is readable (usually root-only).
 - Aborts automatically above a temperature limit (95 °C by default)
 - Per-phase pass/fail with ops/s, peak temperature, clock and power, plus an overall verdict
 - **Slow core detection**: in a per-core sweep, a core more than 10% slower than the median of its type (P or E) is flagged
 - **Run history**: each complete steady-load run's ops/s is saved to `~/.local/share/cpu-degradation-test/history.json`. The next identical run (same CPU, preset, workload, data set, load and duration) shows the change per phase and overall, so you can track degradation over time.
-- Saves a text report, and exports the sensor log as CSV
+- Saves a text report, and exports the sensor log as CSV (including per-core temperatures)
 
 ## Requirements
 

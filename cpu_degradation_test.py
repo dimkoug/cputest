@@ -97,8 +97,20 @@ def cpu_num(path):
     return int(re.search(r"(\d+)$", path).group(1))
 
 
+@dataclass
+class Core:
+    cpu: int          # first logical CPU of the core
+    kind: str         # P-core, E-core or core
+    core_id: int      # topology core_id, matches coretemp's "Core N"
+    cpus: list        # all logical CPUs (hardware threads) of the core
+
+    @property
+    def letter(self):
+        return {"P-core": "P", "E-core": "E"}.get(self.kind, "C")
+
+
 def physical_cores():
-    """One (logical_cpu, kind) per physical core, first sibling of each."""
+    """One Core per physical core, in logical-CPU order."""
     p_cores = parse_cpulist(read("/sys/devices/cpu_core/cpus"))
     e_cores = parse_cpulist(read("/sys/devices/cpu_atom/cpus"))
     seen, cores = set(), []
@@ -109,15 +121,18 @@ def physical_cores():
         seen.add(siblings)
         cpu = cpu_num(d)
         kind = "P-core" if cpu in p_cores else "E-core" if cpu in e_cores else "core"
-        cores.append((cpu, kind))
+        core_id = int(read(f"{d}/topology/core_id", "-1") or -1)
+        cores.append(Core(cpu, kind, core_id, sorted(parse_cpulist(siblings))))
     return cores
 
 
 class Sensors:
     def __init__(self):
         self.pkg_files, self.core_files = [], []
+        self.core_temp_files = {}  # core_id -> temp input (Intel coretemp)
         for d in glob.glob("/sys/class/hwmon/hwmon*"):
-            if read(f"{d}/name") not in ("coretemp", "k10temp", "zenpower"):
+            name = read(f"{d}/name")
+            if name not in ("coretemp", "k10temp", "zenpower"):
                 continue
             for lab in glob.glob(f"{d}/temp*_label"):
                 label = read(lab)
@@ -126,6 +141,8 @@ class Sensors:
                     self.pkg_files.append(inp)
                 elif label.startswith(("Core", "Tccd")):
                     self.core_files.append(inp)
+                    if name == "coretemp" and (m := re.fullmatch(r"Core (\d+)", label)):
+                        self.core_temp_files[int(m.group(1))] = inp
         self.freq_files = glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq")
         hw_max = [int(read(f, "0")) for f in
                   glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/cpuinfo_max_freq")]
@@ -159,6 +176,16 @@ class Sensors:
         pkg = self._max(self.pkg_files, 1000)
         core = self._max(self.core_files, 1000)
         return (pkg if pkg is not None else core), core, self._max(self.freq_files, 1000)
+
+    def core_temps(self):
+        """{core_id: °C} for every core with its own sensor."""
+        out = {}
+        for cid, f in self.core_temp_files.items():
+            try:
+                out[cid] = int(read(f)) / 1000
+            except ValueError:
+                pass
+        return out
 
     def power(self):
         """Package watts since the last call, or None."""
@@ -197,7 +224,8 @@ class Sensors:
 class Phase:
     name: str
     threads: int
-    taskset: int | None = None
+    taskset: int | None = None  # first pinned CPU (for its clock)
+    cpus: list | None = None     # all pinned CPUs
     status: str = "pending"  # pending running passed failed stopped overheat error
     failures: int = 0
     fail_lines: list = field(default_factory=list)
@@ -207,6 +235,8 @@ class Phase:
     peak_temp: float | None = None
     peak_mhz: float | None = None
     peak_watts: float | None = None
+    peak_core_temp: float | None = None
+    core_id: int | None = None
     core: int | None = None
     kind: str = ""
     throttle_start: tuple = (0, 0)
@@ -223,13 +253,16 @@ class Phase:
     @property
     def subtitle(self):
         if self.status in ("pending", "running"):
-            where = f" · pinned to CPU {self.taskset}" if self.taskset is not None else ""
+            cpus = ",".join(map(str, self.cpus or []))
+            where = f" · pinned to CPU {cpus}" if self.cpus else ""
             return f"{self.threads} thread{'s' if self.threads != 1 else ''}{where}"
         bits = []
         if self.ops_per_sec is not None:
             bits.append(f"{self.ops_per_sec:,.0f} ops/s")
         if self.peak_temp is not None:
             bits.append(f"peak {self.peak_temp:.0f}°C")
+        if self.peak_core_temp is not None:
+            bits.append(f"this core {self.peak_core_temp:.0f}°C")
         if self.peak_mhz is not None:
             bits.append(f"{self.peak_mhz / 1000:.2f} GHz")
         if self.peak_watts is not None:
@@ -276,7 +309,10 @@ class MainWindow(Adw.ApplicationWindow):
         self.sensors = Sensors()
         self.cores = physical_cores()
         self.phases: list[Phase] = []
-        self.samples = []  # (t, pkg, core, mhz, watts, phase index)
+        # cores with their own temperature sensor, for the heatmap: (index, Core)
+        self.heat_cores = [(i, c) for i, c in enumerate(self.cores)
+                           if c.core_id in self.sensors.core_temp_files]
+        self.samples = []  # (t, pkg, core, mhz, watts, phase index, [per-core °C])
         self.proc = None
         self.pgid = None
         self.var_timer = 0
@@ -336,8 +372,8 @@ class MainWindow(Adw.ApplicationWindow):
 
         sysgrp = Adw.PreferencesGroup(title="System")
         bios = f"{read('/sys/class/dmi/id/bios_version', '?')} ({read('/sys/class/dmi/id/bios_date', '?')})"
-        n_p = sum(1 for _, k in self.cores if k == "P-core")
-        n_e = sum(1 for _, k in self.cores if k == "E-core")
+        n_p = sum(1 for c in self.cores if c.kind == "P-core")
+        n_e = sum(1 for c in self.cores if c.kind == "E-core")
         topo = f"{len(self.cores)} cores / {os.cpu_count()} threads"
         if n_p and n_e:
             topo += f" ({n_p}P + {n_e}E)"
@@ -382,6 +418,13 @@ class MainWindow(Adw.ApplicationWindow):
         self.rounds_row.set_subtitle("Cycle through all cores this many times")
         self.rounds_row.connect("notify::value", self._on_plan_changed)
         plan.add(self.rounds_row)
+        self.max_smt = max((len(c.cpus) for c in self.cores), default=1)
+        self.tpc_row = Adw.SpinRow.new_with_range(1, max(1, self.max_smt), 1)
+        self.tpc_row.set_title("Threads per core")
+        self.tpc_row.set_subtitle("2 also loads each P-core's Hyper-Thread; E-cores have 1"
+                                  if self.max_smt > 1 else "This CPU has 1 thread per core")
+        self.tpc_row.connect("notify::value", self._on_plan_changed)
+        plan.add(self.tpc_row)
         self.limit_row = Adw.SpinRow.new_with_range(70, 105, 1)
         self.limit_row.set_title("Abort above (°C)")
         self.limit_row.set_subtitle("Stops the test if the package stays this hot for 3 s")
@@ -444,17 +487,24 @@ class MainWindow(Adw.ApplicationWindow):
         self.progress = Gtk.ProgressBar(show_text=True, text="Idle")
         box.append(self.progress)
 
-        self.chart = Gtk.DrawingArea(vexpand=True, content_height=260)
+        self.chart = Gtk.DrawingArea(vexpand=True, content_height=220 if self.heat_cores else 260)
         self.chart.set_draw_func(self._draw_chart)
         frame = Gtk.Frame(child=self.chart)
         box.append(frame)
+
+        self.heat = None
+        if self.heat_cores:
+            self.heat = Gtk.DrawingArea(content_height=len(self.heat_cores) * 8 + 34)
+            self.heat.set_draw_func(self._draw_heat)
+            box.append(Gtk.Frame(child=self.heat))
 
         self.log = Gtk.TextView(editable=False, monospace=True, cursor_visible=False,
                                 wrap_mode=Gtk.WrapMode.WORD_CHAR,
                                 top_margin=6, bottom_margin=6, left_margin=8, right_margin=8)
         self.log_end = self.log.get_buffer().create_mark(
             None, self.log.get_buffer().get_end_iter(), False)
-        log_scroll = Gtk.ScrolledWindow(child=self.log, min_content_height=190)
+        log_scroll = Gtk.ScrolledWindow(child=self.log,
+                                        min_content_height=140 if self.heat_cores else 190)
         box.append(Gtk.Frame(child=log_scroll))
         return box
 
@@ -473,10 +523,16 @@ class MainWindow(Adw.ApplicationWindow):
             ladder = sorted({t for t in (1, 2, 4, 8, n // 2, n) if 1 <= t <= n})
             return [Phase(f"{t} thread{'s' if t > 1 else ''}", t) for t in ladder]
         rounds = int(self.rounds_row.get_value())
-        return [Phase((f"Round {r} · " if rounds > 1 else "") + f"Core {i} ({kind})", 1,
-                      taskset=cpu, core=i, kind=kind)
-                for r in range(1, rounds + 1)
-                for i, (cpu, kind) in enumerate(self.cores)]
+        tpc = int(self.tpc_row.get_value())
+        phases = []
+        for r in range(1, rounds + 1):
+            for i, c in enumerate(self.cores):
+                cpus = c.cpus[:tpc]
+                extra = f", {len(cpus)} threads" if len(cpus) > 1 else ""
+                name = (f"Round {r} · " if rounds > 1 else "") + f"Core {i} ({c.kind}{extra})"
+                phases.append(Phase(name, len(cpus), taskset=c.cpu, cpus=cpus,
+                                    core=i, kind=c.kind, core_id=c.core_id))
+        return phases
 
     def _phase_seconds(self):
         return max(1, round(self.minutes_row.get_value() * 60))
@@ -487,6 +543,7 @@ class MainWindow(Adw.ApplicationWindow):
         sweep = self.preset_row.get_selected() == 2
         self.minutes_row.set_title("Minutes per core" if sweep else "Minutes per phase")
         self.rounds_row.set_visible(sweep)
+        self.tpc_row.set_visible(sweep)
         workload = WORKLOADS[self.workload_row.get_selected()][1]
         self.dataset_row.set_sensitive(workload in ("matrix", "matrix-3d"))
         if LOAD_MODES[self.load_row.get_selected()][1] == "variable":
@@ -499,7 +556,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _set_controls(self, running):
         for w in (self.preset_row, self.workload_row, self.minutes_row, self.rounds_row,
-                  self.limit_row, self.stop_err_row, self.kernel_row):
+                  self.tpc_row, self.limit_row, self.stop_err_row, self.kernel_row):
             w.set_sensitive(not running)
         self.load_row.set_sensitive(not running and SETSID is not None)
         workload = WORKLOADS[self.workload_row.get_selected()][1]
@@ -572,8 +629,8 @@ class MainWindow(Adw.ApplicationWindow):
                          "--vm-method", "all"],
         }[self.workload]
         cmd = [STRESS_NG, *args, "--verify", "--metrics-brief", "-t", f"{self.phase_seconds}s"]
-        if phase.taskset is not None:
-            cmd += ["--taskset", str(phase.taskset)]
+        if phase.cpus:
+            cmd += ["--taskset", ",".join(map(str, phase.cpus))]
         if self.load_mode == "variable":
             # own process group, so the whole stress-ng tree can be paused and resumed
             cmd = [SETSID, *cmd]
@@ -860,6 +917,7 @@ class MainWindow(Adw.ApplicationWindow):
     def _tick(self):
         pkg, core, mhz = self.sensors.sample()
         watts = self.sensors.power()
+        temps = self.sensors.core_temps()
         if self.v_watts is not None and watts is not None:
             self.v_watts.set_label(f"{watts:.0f} W")
         self.v_pkg.set_label(f"{pkg:.0f} °C" if pkg is not None else "–")
@@ -867,9 +925,12 @@ class MainWindow(Adw.ApplicationWindow):
         self.v_mhz.set_label(f"{mhz / 1000:.2f} GHz" if mhz else "–")
         if self.running:
             t = time.time() - self.run_start
-            self.samples.append((t, pkg, core, mhz, watts, self.idx))
+            heat = [temps.get(c.core_id) for _, c in self.heat_cores]
+            self.samples.append((t, pkg, core, mhz, watts, self.idx, heat))
             if 0 <= self.idx < len(self.phases):
                 p = self.phases[self.idx]
+                if temps.get(p.core_id) is not None:
+                    p.peak_core_temp = max(p.peak_core_temp or 0, temps[p.core_id])
                 if watts is not None:
                     p.peak_watts = max(p.peak_watts or 0, watts)
                 hot = core if core is not None else pkg
@@ -892,6 +953,8 @@ class MainWindow(Adw.ApplicationWindow):
         elif not self.phases:
             self.v_time.set_label("–")
         self.chart.queue_draw()
+        if self.heat:
+            self.heat.queue_draw()
         return GLib.SOURCE_CONTINUE
 
     def _update_row(self, p):
@@ -1006,6 +1069,111 @@ class MainWindow(Adw.ApplicationWindow):
         plot(3, fmax * 1000, freq_rgb)
         plot(1, tmax, temp_rgb)
 
+    # ---- per-core heatmap
+    HEAT_MIN, HEAT_MAX = 30.0, 100.0
+    HEAT_STOPS = [  # dark purple -> red -> orange -> pale yellow
+        (0.00, (0.12, 0.08, 0.28)),
+        (0.35, (0.55, 0.13, 0.42)),
+        (0.60, (0.88, 0.31, 0.22)),
+        (0.80, (0.98, 0.62, 0.12)),
+        (1.00, (0.99, 0.95, 0.58)),
+    ]
+
+    def _heat_rgb(self, temp):
+        x = min(1.0, max(0.0, (temp - self.HEAT_MIN) / (self.HEAT_MAX - self.HEAT_MIN)))
+        for (x0, c0), (x1, c1) in zip(self.HEAT_STOPS, self.HEAT_STOPS[1:]):
+            if x <= x1:
+                f = (x - x0) / (x1 - x0)
+                return tuple(a + (b - a) * f for a, b in zip(c0, c1))
+        return self.HEAT_STOPS[-1][1]
+
+    def _heat_row(self, core_index):
+        return next((r for r, (i, _) in enumerate(self.heat_cores) if i == core_index), -99)
+
+    def _draw_heat(self, area, cr, w, h):
+        fg = area.get_color()
+        ml, mr, mt, mb = 46, 58, 24, 6  # same side margins as the chart
+        pw, ph = w - ml - mr, h - mt - mb
+        n = len(self.heat_cores)
+        if pw < 60 or ph < n:
+            return
+        row_h = ph / n
+        cr.select_font_face("Sans")
+        cr.set_font_size(11)
+
+        def ink(alpha):
+            cr.set_source_rgba(fg.red, fg.green, fg.blue, alpha)
+
+        ink(0.8)
+        cr.move_to(ml, 16)
+        cr.show_text("Per-core temperature")
+        # legend: gradient bar with its range
+        lw, lx = 120, ml + pw - 120
+        for k in range(lw):
+            cr.set_source_rgb(*self._heat_rgb(self.HEAT_MIN + k / lw * (self.HEAT_MAX - self.HEAT_MIN)))
+            cr.rectangle(lx + k, 7, 1, 10)
+            cr.fill()
+        ink(0.65)
+        lo, hi = f"{self.HEAT_MIN:.0f}°C", f"{self.HEAT_MAX:.0f}°C"
+        cr.move_to(lx - 6 - cr.text_extents(lo).width, 16)
+        cr.show_text(lo)
+        cr.move_to(lx + lw + 6, 16)
+        cr.show_text(hi)
+
+        active = None
+        if self.running and 0 <= self.idx < len(self.phases):
+            active = self.phases[self.idx].core
+        # label every few rows (rows are too thin to label each), plus the tested core
+        cr.set_font_size(9)
+        every = max(1, math.ceil(11 / row_h))
+        for r, (i, c) in enumerate(self.heat_cores):
+            first_of_kind = r == 0 or self.heat_cores[r - 1][1].kind != c.kind
+            if not (i == active or first_of_kind or r % every == 0):
+                continue
+            if i != active and active is not None and abs(r - self._heat_row(active)) < every:
+                continue  # keep clear of the highlighted label
+            label = f"{c.letter}{i}"
+            ink(1.0 if i == active else 0.55)
+            y = mt + r * row_h + row_h / 2 + 3
+            cr.move_to(ml - 6 - cr.text_extents(label).width, y)
+            cr.show_text(label)
+            if i == active:
+                ym = mt + r * row_h + row_h / 2
+                cr.move_to(ml + pw + 4, ym)
+                cr.line_to(ml + pw + 10, ym - 4)
+                cr.line_to(ml + pw + 10, ym + 4)
+                cr.close_path()
+                cr.fill()
+                cr.move_to(ml + pw + 13, y)
+                cr.show_text("testing")
+
+        if not self.samples:
+            ink(0.08)
+            cr.rectangle(ml, mt, pw, ph)
+            cr.fill()
+            return
+        span = max(self.total_seconds if self.running else self.samples[-1][0], 1)
+        step = max(1, len(self.samples) // max(pw, 1))
+        pts = self.samples[::step]
+        for k, s in enumerate(pts):
+            x0 = ml + min(s[0] / span, 1) * pw
+            t1 = pts[k + 1][0] if k + 1 < len(pts) else s[0] + step
+            x1 = ml + min(t1 / span, 1) * pw
+            for r, temp in enumerate(s[6]):
+                if temp is None:
+                    continue
+                cr.set_source_rgb(*self._heat_rgb(temp))
+                cr.rectangle(x0, mt + r * row_h, max(x1 - x0, 1) + 0.5, row_h)
+                cr.fill()
+        # P/E boundary
+        for r in range(1, n):
+            if self.heat_cores[r][1].kind != self.heat_cores[r - 1][1].kind:
+                ink(0.9)
+                cr.set_line_width(1)
+                cr.move_to(ml, mt + r * row_h)
+                cr.line_to(ml + pw, mt + r * row_h)
+                cr.stroke()
+
     # ---- report
     def _report(self):
         lines = [
@@ -1068,11 +1236,13 @@ class MainWindow(Adw.ApplicationWindow):
             with open(path, "w", newline="") as out:
                 w = csv.writer(out)
                 w.writerow(["seconds", "phase", "package_c", "hottest_core_c",
-                            "fastest_mhz", "package_w"])
-                for t, pkg, core, mhz, watts, idx in self.samples:
+                            "fastest_mhz", "package_w",
+                            *(f"core{i}_{c.letter}_c" for i, c in self.heat_cores)])
+                for t, pkg, core, mhz, watts, idx, heat in self.samples:
                     name = self.phases[idx].name if 0 <= idx < len(self.phases) else ""
                     w.writerow([f"{t:.1f}", name,
-                                *("" if v is None else f"{v:.1f}" for v in (pkg, core, mhz, watts))])
+                                *("" if v is None else f"{v:.1f}"
+                                  for v in (pkg, core, mhz, watts, *heat))])
             self.toasts.add_toast(Adw.Toast(title=f"Saved {os.path.basename(path)}"))
         except OSError as e:
             self.toasts.add_toast(Adw.Toast(title=f"Couldn't save: {e.strerror}"))
